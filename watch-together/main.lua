@@ -1635,7 +1635,18 @@ function remember()
 end
 
 -- Also when a file is left (another episode or torrent opened), or its last seconds would be lost.
-mp.add_hook("on_unload", 50, function() remember() end)
+mp.add_hook("on_unload", 50, function()
+    -- Remember the selected audio track's title so the next torrent episode picks the same dub.
+    if engine_hash(mp.get_property("path")) then
+        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
+            if tr.type == "audio" and tr.selected then
+                buffer.audio_title = tr.title or nil
+                break
+            end
+        end
+    end
+    remember()
+end)
 
 local function resume_to(e)
     if e.file == media_name() then
@@ -2515,6 +2526,7 @@ end)
 -- own first, then the release's in folder order), else the release's first voice-over of unknown language
 -- (studios rarely say "rus", and a separate audio file is almost always a translation). Else mpv's choice.
 -- mpv itself keeps no choice from one file to the next, so this runs for every episode.
+-- When the user chose a dub in the previous episode, the same title wins: buffer.audio_title is set in on_unload.
 local function pick_audio(list, urls)
     if lang ~= "ru" or mp.get_property("options/aid") ~= "auto" then return end
     local alang = mp.get_property_native("options/alang")
@@ -2522,8 +2534,24 @@ local function pick_audio(list, urls)
     local ext, choice = {}, nil
     for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
         if tr.type == "audio" then
-            if tr.external then ext[tr["external-filename"] or ""] = tr.id
-            elseif not choice and ({ ru = true, rus = true, russian = true })[(tr.lang or ""):lower()] then choice = tr.id end
+            if tr.external then ext[tr["external-filename"] or ""] = tr.id end
+        end
+    end
+    -- The title remembered from the previous episode wins: the user chose that dub.
+    if buffer.audio_title then
+        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
+            if tr.type == "audio" and tr.title == buffer.audio_title then choice = tr.id break end
+        end
+        if not choice then
+            for k, e in ipairs(list) do
+                if e.kind == "audio" and e.title == buffer.audio_title then choice = ext[urls[k]] break end
+            end
+        end
+    end
+    if not choice then
+        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
+            if tr.type == "audio" and not tr.external
+               and ({ ru = true, rus = true, russian = true })[(tr.lang or ""):lower()] then choice = tr.id break end
         end
     end
     for k, e in ipairs(list) do
@@ -2533,7 +2561,7 @@ local function pick_audio(list, urls)
         if not choice and e.kind == "audio" and not e.lang and e.voice then choice = ext[urls[k]] end
     end
     if not choice then return end
-    tlog("audio: track %d first", choice)
+    tlog("audio: track %d first%s", choice, buffer.audio_title and (" (remembered: " .. buffer.audio_title .. ")") or "")
     mp.set_property("file-local-options/aid", tostring(choice))
 end
 
