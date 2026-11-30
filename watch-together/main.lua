@@ -460,6 +460,7 @@ local check_room            -- guest: {left} of the host's check, from the room 
 local last_missing          -- guest: the room's file last logged as missing here
 local send_torrent, on_room_torrent, drop_room_torrent, start_check, stop_check, check_result  -- defined further down
 local preload_next          -- defined in the torrent section; the 1 s timer calls it
+local torrent_audio         -- defined in the torrent section; keeps the chosen dub across episodes
 local report_wait           -- defined with the waiting code; the host's first answer calls it
 
 local show_panel = false
@@ -1623,8 +1624,11 @@ function remember()
     if not settings.resume_memory or not (role or engine_hash(mp.get_property("path"))) then return end
     local key, pos, name = history_key(), mp.get_property_number("time-pos"), media_name()
     if not key or not pos or not name then return end
+    local hash = engine_hash(mp.get_property("path"))
+    local t = hash and torrents[hash]
+    if t and torrent_audio then torrent_audio.save() end
     local h = load_history()
-    h[key] = { file = name, pos = pos, t = os.time() }
+    h[key] = { file = name, pos = pos, t = os.time(), audio = t and t.audio or nil }
     -- Keep the 50 most recent folders.
     local keys = {}
     for k, v in pairs(h) do if type(v) == "table" and type(v.t) == "number" then keys[#keys + 1] = k else h[k] = nil end end
@@ -1636,15 +1640,7 @@ end
 
 -- Also when a file is left (another episode or torrent opened), or its last seconds would be lost.
 mp.add_hook("on_unload", 50, function()
-    -- Remember the selected audio track's title so the next torrent episode picks the same dub.
-    if engine_hash(mp.get_property("path")) then
-        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
-            if tr.type == "audio" and tr.selected then
-                buffer.audio_title = tr.title or nil
-                break
-            end
-        end
-    end
+    if torrent_audio then torrent_audio.on_unload() end
     remember()
 end)
 
@@ -2011,6 +2007,237 @@ local function file_url(path)
 end
 
 -- "S1E2" before "S1E10".
+-- Which audio plays in a torrent episode: if the user already chose a track in this torrent, keep the same
+-- dub (even with alang or a non-Russian UI, and even when the track is untitled original audio or sits in a
+-- folder whose file names carry episode titles). Otherwise, for a Russian player with no alang and aid=auto:
+-- a Russian track (the video's own first, then the release's in folder order), else the release's first
+-- voice-over of unknown language (studios rarely say "rus", and a separate audio file is almost always a
+-- translation). Else mpv's choice. mpv resets aid when switching torrent episodes, so this runs per episode.
+-- Wrapped in its own function so its locals do not count against the main chunk's 200-local LuaJIT limit.
+(function()
+    local audio_state = { loaded = false, user_changed = false, picked = false, matched = false,
+                          initial_aid = nil, own_aid = nil, last_obs = nil }
+
+    local function norm_str(s) return type(s) == "string" and s ~= "" and s or nil end
+    local function track_dir(path) return path:match("^(.*)/[^/]*$") or "" end
+
+    local function valid_audio(a)
+        if type(a) ~= "table" then return nil end
+        if a.none == true then return { none = true } end
+        if type(a.external) ~= "boolean" then return nil end
+        local idx = type(a.emb_idx) == "number" and a.emb_idx >= 1 and a.emb_idx < 1000 and math.floor(a.emb_idx) or nil
+        return {
+            external = a.external,
+            title = norm_str(a.title) and a.title:sub(1, 256) or nil,
+            lang = norm_str(a.lang) and a.lang:sub(1, 32):lower() or nil,
+            dir = norm_str(a.dir) and a.dir:sub(1, 512) or nil,
+            name = norm_str(a.name) and a.name:sub(1, 256) or nil,
+            emb_idx = idx,
+        }
+    end
+
+    local function snapshot_audio(t, index)
+        local by_idx = {}
+        for _, e in ipairs(t.extras and t.extras[index] or {}) do
+            if e.kind == "audio" then by_idx[e.i] = e end
+        end
+        local emb_idx, audio_count = 0, 0
+        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
+            if tr.type == "audio" then
+                audio_count = audio_count + 1
+                if not tr.external then emb_idx = emb_idx + 1 end
+                if tr.selected then
+                    local l = norm_str(tr.lang)
+                    local sel = {
+                        external = tr.external == true,
+                        title = norm_str(tr.title),
+                        lang = l and l:lower() or nil,
+                        emb_idx = not tr.external and emb_idx or nil,
+                    }
+                    if tr.external then
+                        local h, idx = engine_hash(tr["external-filename"])
+                        local e = (h == t.hash and idx) and by_idx[idx] or nil
+                        if e then
+                            sel.dir = norm_str(track_dir(e.path))
+                            sel.name = norm_str(e.name)
+                        end
+                    end
+                    return sel
+                end
+            end
+        end
+        if audio_count > 0 and mp.get_property("aid") == "no" then return { none = true } end
+        return nil
+    end
+
+    local function match_audio(pref, list, urls)
+        if type(pref) ~= "table" then return nil end
+        local by_url, dir_counts = {}, {}
+        for k, e in ipairs(list) do
+            if e.kind == "audio" then
+                if urls[k] then by_url[urls[k]] = e end
+                local d = track_dir(e.path)
+                if d ~= "" then dir_counts[d] = (dir_counts[d] or 0) + 1 end
+            end
+        end
+        local candidates, emb_idx = {}, 0
+        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
+            if tr.type == "audio" then
+                if not tr.external then emb_idx = emb_idx + 1 end
+                local e = tr.external and by_url[tr["external-filename"] or ""] or nil
+                local l = norm_str(tr.lang)
+                candidates[#candidates + 1] = {
+                    id = tr.id,
+                    external = tr.external == true,
+                    title = norm_str(tr.title),
+                    lang = l and l:lower() or nil,
+                    emb_idx = not tr.external and emb_idx or nil,
+                    dir = e and norm_str(track_dir(e.path)) or nil,
+                    name = e and norm_str(e.name) or nil,
+                }
+            end
+        end
+        if #candidates == 0 then return nil end
+        if pref.none then return "no" end
+
+        if pref.title then
+            local best_id, best_score = nil, -1
+            for _, c in ipairs(candidates) do
+                if c.title == pref.title then
+                    local score = 0
+                    if c.external == pref.external then score = score + 100 end
+                    if pref.lang and c.lang == pref.lang then score = score + 10 end
+                    if pref.dir and c.dir == pref.dir then score = score + 5 end
+                    if pref.emb_idx and c.emb_idx == pref.emb_idx then score = score + 5 end
+                    if score > best_score then best_score, best_id = score, c.id end
+                end
+            end
+            if best_id then return best_id end
+        end
+
+        if pref.external then
+            if pref.dir and dir_counts[pref.dir] == 1 then
+                for _, c in ipairs(candidates) do
+                    if c.external and c.dir == pref.dir then return c.id end
+                end
+            end
+            if pref.name then
+                local found, count = nil, 0
+                for _, c in ipairs(candidates) do
+                    if c.external and c.name == pref.name then found, count = c.id, count + 1 end
+                end
+                if count == 1 then return found end
+            end
+            return nil
+        end
+
+        if not pref.title then
+            local best_id, best_score = nil, -1
+            for _, c in ipairs(candidates) do
+                if not c.external and (c.lang == pref.lang or c.lang == nil or pref.lang == nil) then
+                    local same_lang = c.lang == pref.lang
+                    local score = (not c.title and 100 or 0) + (same_lang and 50 or 0)
+                                + (pref.emb_idx and c.emb_idx == pref.emb_idx and 10 or 0)
+                    local min_score = same_lang and 50 or 110
+                    if score >= min_score and score > best_score then best_score, best_id = score, c.id end
+                end
+            end
+            if best_id then return best_id end
+        end
+        return nil
+    end
+
+    local function pick_audio(t, list, urls)
+        audio_state.picked = false
+        audio_state.matched = false
+        local aid_opt = mp.get_property("options/aid")
+        local choice = t.audio and aid_opt ~= "no" and match_audio(t.audio, list, urls) or nil
+        if choice then
+            audio_state.matched = true
+        else
+            if lang ~= "ru" or aid_opt ~= "auto" then return end
+            local alang = mp.get_property_native("options/alang")
+            if type(alang) == "table" and #alang > 0 then return end
+            local ext = {}
+            for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
+                if tr.type == "audio" then
+                    if tr.external then ext[tr["external-filename"] or ""] = tr.id
+                    elseif not choice and ({ ru = true, rus = true, russian = true })[(tr.lang or ""):lower()] then choice = tr.id end
+                end
+            end
+            for k, e in ipairs(list) do
+                if not choice and e.kind == "audio" and e.lang == "ru" then choice = ext[urls[k]] end
+            end
+            for k, e in ipairs(list) do
+                if not choice and e.kind == "audio" and not e.lang and e.voice then choice = ext[urls[k]] end
+            end
+        end
+        if not choice then return end
+        audio_state.picked = true
+        tlog("audio: track %s first%s", tostring(choice), audio_state.matched and " (remembered)" or "")
+        mp.set_property("file-local-options/aid", tostring(choice))
+    end
+
+    mp.observe_property("aid", "string", function(_, val)
+        audio_state.last_obs = val
+        if not audio_state.loaded then return end
+        if val == audio_state.initial_aid then audio_state.initial_aid = nil return end
+        if val == audio_state.own_aid then audio_state.own_aid = nil return end
+        audio_state.initial_aid = nil
+        audio_state.user_changed = true
+    end)
+
+    torrent_audio = {
+        valid = valid_audio,
+        pick = pick_audio,
+        on_start = function()
+            audio_state.loaded = false
+            audio_state.user_changed = false
+            audio_state.picked = false
+            audio_state.matched = false
+            audio_state.initial_aid = nil
+            audio_state.own_aid = nil
+        end,
+        on_loaded = function()
+            local hash = engine_hash(mp.get_property("path"))
+            if not (hash and torrents[hash]) then return end
+            local aid = mp.get_property("aid")
+            audio_state.own_aid = nil
+            audio_state.initial_aid = (aid and aid ~= audio_state.last_obs) and aid or nil
+            audio_state.loaded = true
+        end,
+        save = function()
+            if not audio_state.loaded then return end
+            local hash, index = engine_hash(mp.get_property("path"))
+            local t = hash and torrents[hash]
+            if not t then return end
+            if audio_state.user_changed or (not t.audio and audio_state.picked) then
+                local snap = snapshot_audio(t, index)
+                if snap then t.audio = snap end
+            end
+        end,
+        on_unload = function()
+            torrent_audio.save()
+            audio_state.loaded = false
+            audio_state.own_aid = nil
+            audio_state.initial_aid = nil
+        end,
+        on_late = function(t, list, urls)
+            if t.audio and not t.audio.none and not audio_state.matched and not audio_state.user_changed
+               and mp.get_property("options/aid") ~= "no" then
+                local id = match_audio(t.audio, list, urls)
+                if id then
+                    audio_state.matched = true
+                    audio_state.picked = true
+                    audio_state.own_aid = tostring(id)
+                    tlog("audio: track %s selected late (remembered)", tostring(id))
+                    mp.set_property("file-local-options/aid", tostring(id))
+                end
+            end
+        end,
+    }
+end)()
+
 local function natural_key(s)
     return (s:lower():gsub("%d+", function(d) return string.rep("0", 12 - #d) .. d end))
 end
@@ -2035,6 +2262,10 @@ local function set_torrent_files(t, list)
     local files = #videos > 0 and videos or all
     table.sort(files, function(x, y) return natural_key(x.path) < natural_key(y.path) end)
     t.files = files
+    if settings.resume_memory and t.audio == nil and t.hash then
+        local h = load_history()["btih:" .. t.hash]
+        if type(h) == "table" then t.audio = torrent_audio.valid(h.audio) end
+    end
     local fonts
     t.extras, fonts = tracks.attach(all)
     local n, ass = 0, false
@@ -2522,49 +2753,6 @@ mp.register_script_message("watch-together-check", function()
     start_check()
 end)
 
--- Which audio a Russian player hears first, unless it set alang or aid itself: a Russian track (the video's
--- own first, then the release's in folder order), else the release's first voice-over of unknown language
--- (studios rarely say "rus", and a separate audio file is almost always a translation). Else mpv's choice.
--- mpv itself keeps no choice from one file to the next, so this runs for every episode.
--- When the user chose a dub in the previous episode, the same title wins: buffer.audio_title is set in on_unload.
-local function pick_audio(list, urls)
-    if lang ~= "ru" or mp.get_property("options/aid") ~= "auto" then return end
-    local alang = mp.get_property_native("options/alang")
-    if type(alang) == "table" and #alang > 0 then return end
-    local ext, choice = {}, nil
-    for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
-        if tr.type == "audio" then
-            if tr.external then ext[tr["external-filename"] or ""] = tr.id end
-        end
-    end
-    -- The title remembered from the previous episode wins: the user chose that dub.
-    if buffer.audio_title then
-        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
-            if tr.type == "audio" and tr.title == buffer.audio_title then choice = tr.id break end
-        end
-        if not choice then
-            for k, e in ipairs(list) do
-                if e.kind == "audio" and e.title == buffer.audio_title then choice = ext[urls[k]] break end
-            end
-        end
-    end
-    if not choice then
-        for _, tr in ipairs(mp.get_property_native("track-list") or {}) do
-            if tr.type == "audio" and not tr.external
-               and ({ ru = true, rus = true, russian = true })[(tr.lang or ""):lower()] then choice = tr.id break end
-        end
-    end
-    for k, e in ipairs(list) do
-        if not choice and e.kind == "audio" and e.lang == "ru" then choice = ext[urls[k]] end
-    end
-    for k, e in ipairs(list) do
-        if not choice and e.kind == "audio" and not e.lang and e.voice then choice = ext[urls[k]] end
-    end
-    if not choice then return end
-    tlog("audio: track %d first%s", choice, buffer.audio_title and (" (remembered: " .. buffer.audio_title .. ")") or "")
-    mp.set_property("file-local-options/aid", tostring(choice))
-end
-
 -- The episode's own subtitle and audio files from the torrent join its tracks before mpv picks among them.
 -- They are added all at once, since each waits for its first pieces from the swarm, for at most 5 s; one
 -- that takes longer is still added, only after the choice. Fonts fetched for the torrent apply from here.
@@ -2579,10 +2767,10 @@ mp.add_hook("on_preloaded", 50, function(hook)
     local function go_on()
         if not waiting then return end
         waiting = false
-        if mp.get_property("path") == path then pick_audio(list, urls) end  -- not if another file was asked for meanwhile
+        if mp.get_property("path") == path then torrent_audio.pick(t, list, urls) end  -- not if another file was asked for meanwhile
         hook:cont()
     end
-    if #list == 0 then pick_audio(list, urls) return end
+    if #list == 0 then torrent_audio.pick(t, list, urls) return end
     hook:defer()
     local left, names = #list, {}
     for k, e in ipairs(list) do
@@ -2592,7 +2780,11 @@ mp.add_hook("on_preloaded", 50, function(hook)
             function(ok, _, err)
                 if not ok then tlog("track %s: %s", e.path, tostring(err)) end
                 left = left - 1
-                if left == 0 then go_on() end
+                if waiting then
+                    if left == 0 then go_on() end
+                elseif ok and e.kind == "audio" and mp.get_property("path") == path then
+                    torrent_audio.on_late(t, list, urls)
+                end
             end)
     end
     tlog("tracks for #%d: %s", index, table.concat(names, ", "))
@@ -2793,6 +2985,7 @@ mp.register_event("file-loaded", function()
     end
     -- The swarm check belongs to the episode it was started on.
     local hash, index = engine_hash(mp.get_property("path"))
+    if torrent_audio then torrent_audio.on_loaded() end
     if hash or room_torrent then tlog("file loaded: %s (%s)", tostring(media_name()), hash and "torrent stream" or "not a torrent stream") end
     if role ~= "join" then
         if check and check.hash ~= hash then stop_check() end
@@ -2804,6 +2997,7 @@ end)
 
 mp.register_event("start-file", function()
     loading_since = mp.get_time()
+    if torrent_audio then torrent_audio.on_start() end
     -- An opened magnet or .torrent has turned into the torrent's files: its own entry goes.
     if not next(replaced) then return end
     local pos = mp.get_property_number("playlist-pos", -1)

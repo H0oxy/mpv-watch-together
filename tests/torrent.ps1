@@ -25,6 +25,7 @@ $speedFile = Join-Path $run 'speed.txt'; [IO.File]::WriteAllText($speedFile, '50
 # The episodes stand in for audio files: audio-add takes their audio track.
 $h4 = '4444444444444444444444444444444444444444'
 $h6 = '6666666666666666666666666666666666666666'   # seasons in folders
+$h7 = '7777777777777777777777777777777777777777'   # multiple dubs across episodes
 $ass = Join-Path $run 'sub.ass'
 [IO.File]::WriteAllText($ass, "[Script Info]`nScriptType: v4.00+`n`n[Events]`nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`nDialogue: 0,0:00:01.00,0:00:50.00,Default,,0,0,0,,hello`n")
 $cfg = @{ torrents = @{ $h1 = @(@('Show/S01E01.mkv', $ep1), @('Show/S01E02.mkv', $ep2), @('Show/cover.jpg', $cover));
@@ -33,7 +34,12 @@ $cfg = @{ torrents = @{ $h1 = @(@('Show/S01E01.mkv', $ep1), @('Show/S01E02.mkv',
                                 @('Ext/Rus Sound/Anidub/Show 01.mka', $ep2), @('Ext/Rus Sound/Anidub/Show 02.mka', $ep1),
                                 @('Ext/Rus Subs/Show 01.ass', $ass), @('Ext/Rus Subs/Show 02.ass', $ass),
                                 @('Ext/Rus Subs/Fonts/Some Font.ttf', $cover));
-                        $h6 = @(@('Big/Season 1/E01.mkv', $ep1), @('Big/Season 1/E02.mkv', $ep2), @('Big/Season 2/S2E01.mkv', $ep1)) };
+                        $h6 = @(@('Big/Season 1/E01.mkv', $ep1), @('Big/Season 1/E02.mkv', $ep2), @('Big/Season 2/S2E01.mkv', $ep1));
+                        $h7 = @(@('Dub/Ep 01.mkv', $ep1), @('Dub/Ep 02.mkv', $ep2), @('Dub/Ep 03.mkv', $ep1), @('Dub/Ep 04.mkv', $ep2),
+                                @('Dub/Rus Sound/Anidub/Ep 01.mka', $ep2), @('Dub/Rus Sound/Anidub/Ep 02.mka', $ep1),
+                                @('Dub/Rus Sound/Anidub/Ep 03.mka', $ep2), @('Dub/Rus Sound/Anidub/Ep 04.mka', $ep1),
+                                @('Dub/Rus Sound/LostFilm/Ep 01.mka', $ep2), @('Dub/Rus Sound/LostFilm/Ep 02 - Sequel.mka', $ep1),
+                                @('Dub/Rus Sound/LostFilm/Ep 04.mka', $ep1)) };
           speed_file = $speedFile; bt_port = $BtPort }
 $cfgFile = Join-Path $run 'fake.json'; [IO.File]::WriteAllText($cfgFile, (ConvertTo-Json -Depth 6 $cfg))
 $magnet = "magnet:?xt=urn:btih:$h1&dn=Show&tr=udp%3A%2F%2Ftracker.example%3A80"
@@ -249,7 +255,8 @@ try {
     # Extra tracks: E (Russian display language) opens a release whose voice-over and ASS subtitles lie in
     # folders of their own. Each episode gets its own files as tracks, the Russian voice-over plays, and the
     # subtitles' font is fetched and used from the next episode on.
-    $procs += Start-Player 'E' @($ep1) $Port 'ru'
+    $peProc = Start-Player 'E' @($ep1) $Port 'ru'
+    $procs += $peProc
     $pe = Open-Ipc 'wt-tor-E'
     [void](Wait-Until { (P $pe 'time-pos') -gt 0 } 10)
     $fontDir = Join-Path $env:TEMP "watch-together\fonts\$h4"
@@ -273,6 +280,62 @@ try {
     $ok = Wait-Until { (Title $pe) -eq 'Show 02.mkv' -and @(Ext-Tracks $pe | Where-Object { $_.'external-filename' -like '*index=4&*' -or $_.'external-filename' -like '*index=6&*' }).Count -eq 2 } 15
     Check 'the next episode gets its own tracks' $ok (Show-Tracks $pe)
     Check 'the font folder applies from the next episode' ((P $pe 'sub-fonts-dir') -eq $fontDir) (P $pe 'sub-fonts-dir')
+
+    # Audio track memory across episodes (and across restart): pick a second dub on ep 1, keep it on ep 2
+    # (even when the file's own title differs), fall back on ep 3 without forgetting it for ep 4, keep an
+    # untitled original track when switched to it, and keep the choice after restarting mpv.
+    function Sel-Audio($ipc) { @((P $ipc 'track-list') | Where-Object { $_.type -eq 'audio' -and $_.selected })[0] }
+    $null = I $pe @('loadfile', "magnet:?xt=urn:btih:$h7", 'replace')
+    [void](Wait-Until { (Engine-Count $pe) -eq 4 } 10)
+    Start-Sleep -Milliseconds 300
+    $null = I $pe @('script-message', 'watch-together-pick', '1')
+    $ok = Wait-Until { (Title $pe) -eq 'Ep 01.mkv' -and @(Ext-Tracks $pe | Where-Object { $_.type -eq 'audio' }).Count -eq 2 } 15
+    $lf = Ext-Tracks $pe | Where-Object { $_.type -eq 'audio' -and $_.title -eq 'LostFilm' }
+    if ($ok -and $lf) { $null = I $pe @('set_property', 'aid', [string]$lf.id) }
+    $ok = $ok -and (Wait-Until { (Sel-Audio $pe).title -eq 'LostFilm' } 5)
+    $null = I $pe @('playlist-next')
+    $ok2 = $ok -and (Wait-Until { (Title $pe) -eq 'Ep 02.mkv' -and (Sel-Audio $pe).'external-filename' -like '*index=10&*' } 15)
+    Check 'chosen dub stays on the next episode (by folder even when title has episode name)' $ok2 (Show-Tracks $pe)
+    $null = I $pe @('playlist-next')
+    $ok3 = $ok2 -and (Wait-Until { (Title $pe) -eq 'Ep 03.mkv' -and (Sel-Audio $pe).title -eq 'Anidub' } 15)
+    Check 'episode missing the chosen dub falls back without overwriting the preference' $ok3 (Show-Tracks $pe)
+    $null = I $pe @('playlist-next')
+    $ok4 = $ok3 -and (Wait-Until { (Title $pe) -eq 'Ep 04.mkv' -and (Sel-Audio $pe).title -eq 'LostFilm' } 15)
+    Check 'later episode restores the chosen dub after fallback' $ok4 (Show-Tracks $pe)
+    $null = I $pe @('set_property', 'aid', '1')
+    [void](Wait-Until { (Sel-Audio $pe).id -eq 1 } 5)
+    $null = I $pe @('playlist-prev')
+    $ok5 = $ok4 -and (Wait-Until { (Title $pe) -eq 'Ep 03.mkv' -and (Sel-Audio $pe).id -eq 1 -and -not (Sel-Audio $pe).external } 15)
+    Check 'switching to untitled embedded track is preserved on episode switch' $ok5 (Show-Tracks $pe)
+    # Switch back to LostFilm on Ep 04, quit E, and reopen in a new mpv with E's config folder.
+    $null = I $pe @('playlist-next')
+    [void](Wait-Until { (Title $pe) -eq 'Ep 04.mkv' -and @(Ext-Tracks $pe | Where-Object { $_.type -eq 'audio' }).Count -eq 2 } 15)
+    $lf4 = Ext-Tracks $pe | Where-Object { $_.type -eq 'audio' -and $_.title -eq 'LostFilm' }
+    if ($lf4) { $null = I $pe @('set_property', 'aid', [string]$lf4.id) }
+    [void](Wait-Until { (Sel-Audio $pe).title -eq 'LostFilm' } 5)
+    $null = I $pe @('quit')
+    [void](Wait-Until { $peProc.HasExited } 10)
+    $procs += Start-Player 'E' @($ep1) $Port 'ru'
+    $pe2 = Open-Ipc 'wt-tor-E'
+    [void](Wait-Until { (P $pe2 'time-pos') -gt 0 } 10)
+    $null = I $pe2 @('loadfile', "magnet:?xt=urn:btih:$h7", 'replace')
+    $ok6 = Wait-Until { (Title $pe2) -eq 'Ep 04.mkv' -and (Sel-Audio $pe2).title -eq 'LostFilm' } 15
+    Check 'chosen dub is remembered in history across mpv restarts' $ok6 (Show-Tracks $pe2)
+    # Non-Russian UI: choosing a dub with cycle audio still carries over to the next episode.
+    $procs += Start-Player 'H' @($ep1) $Port 'en'
+    $ph = Open-Ipc 'wt-tor-H'
+    [void](Wait-Until { (P $ph 'time-pos') -gt 0 } 10)
+    $null = I $ph @('loadfile', "magnet:?xt=urn:btih:$h7", 'replace')
+    [void](Wait-Until { (Engine-Count $ph) -eq 4 } 10)
+    Start-Sleep -Milliseconds 300
+    $null = I $ph @('script-message', 'watch-together-pick', '1')
+    [void](Wait-Until { (Title $ph) -eq 'Ep 01.mkv' -and @(Ext-Tracks $ph | Where-Object { $_.type -eq 'audio' }).Count -eq 2 } 15)
+    $lfh = Ext-Tracks $ph | Where-Object { $_.type -eq 'audio' -and $_.title -eq 'LostFilm' }
+    if ($lfh) { $null = I $ph @('set_property', 'aid', [string]$lfh.id) }
+    [void](Wait-Until { (Sel-Audio $ph).title -eq 'LostFilm' } 5)
+    $null = I $ph @('playlist-next')
+    $ok7 = Wait-Until { (Title $ph) -eq 'Ep 02.mkv' -and (Sel-Audio $ph).'external-filename' -like '*index=10&*' } 15
+    Check 'non-Russian UI keeps manually chosen dub across episodes' $ok7 (Show-Tracks $ph)
 
     # The window's close button while a dropped torrent waits for its episode to be chosen: mpv waits for the
     # plugin's held load, so the plugin must let go, and mpv quits.
